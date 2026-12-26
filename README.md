@@ -2,7 +2,9 @@
 
 本地检查与一键关闭 Claude 的小工具，支持 macOS 和 Windows。
 
-只有一个应用：打开后自动检查并列出进程，需要关闭时点 **一键关闭**。关闭后会再次检查并显示残留、受保护进程或读取失败。关闭会中断 Claude 正在进行的对话、Claude Code 和本地子任务，使用前请保存工作。
+打开应用会自动检查本机，按类别显示进程数量。展开详情可查看路径和警告。**重新检查**只读取状态，**一键关闭**会中断 Claude、Claude Code、macOS 上的 Claude Duet 以及相关本地任务，可能包括 SSH 会话和开发服务器。请先保存工作。
+
+同一窗口会记住已识别的任务，即使 Claude 主程序在你点击按钮前已经退出，也会继续核对这些任务。每次关闭只处理操作开始时核实的进程。随后启动的进程会在复查中显示，需要时再点重试。关闭后会再做三轮只读复查。绿色表示在检查范围内未发现残留，红色表示关闭后仍有残留，黄色表示无法完整确认。**任何颜色都不代表网络已隔离。**
 
 ## 下载与使用
 
@@ -30,9 +32,9 @@ macOS 应用采用本地临时签名，Windows 应用未购买代码签名证书
 
 ## 识别与结束范围
 
-- macOS：当前用户的 Claude 桌面版、内置与独立 Claude Code、明确的 Node/Bun CLI 脚本入口及能追溯的子进程。
-- Windows：当前用户、当前登录会话内的对应本地进程；另外单独检查并请求停止身份核验通过的 Cowork 后台服务。详细规则见 [Windows 说明](windows/README.md)。
-- 按真实可执行文件和实际脚本入口识别，不扫描整条命令中的任意 `claude` 文本。普通浏览器参数、笔记文件名不会成为匹配依据。
+- macOS 检查当前用户的 Claude Desktop、Claude Code、Claude Duet 及可追溯子进程。支持内置的 `claude-code`、`claude-code-fixed` 和 `claude-code-spare` 目录。Duet 使用独立的应用标识，不需要安装或启动它才能使用本工具。
+- Windows 检查当前用户、当前登录会话内的 Claude、Claude Code 和关联子进程，另行检查并请求停止身份核验通过的 Cowork 后台服务。详细规则见 [Windows 说明](windows/README.md)。
+- 原生应用需要通过离线发布者核验，只有同名线索时会保留进程并提示手动确认。Node/Bun 按实际脚本入口识别，不扫描整条命令中的任意 `claude` 文本。普通浏览器参数、笔记文件名不会成为匹配依据。
 - 结束前复核进程身份，防止 PID 被另一个进程复用。保留工具自身及其祖先；受保护的 Claude 祖先仍应在结果中显示，建议从桌面独立启动工具再处理。
 - 权限或读取失败会提示检查不完整，不能把这类结果当作“已经全部关闭”。
 
@@ -46,6 +48,8 @@ macOS 需要系统的 Xcode Command Line Tools：
 bash macos/test.sh
 bash macos/build.sh
 bash macos/verify.sh
+bash macos/package.sh
+# 如需安装桌面入口，再执行
 bash macos/install.sh
 ```
 
@@ -54,6 +58,8 @@ bash macos/install.sh
 ```bash
 ./macos/build/ClaudeControl --status
 ```
+
+只读输出中，`scan_complete` 表示检查是否完整，`confirmed_closed` 仅指覆盖范围内未检测到残留且没有错误或警告。每次独立命令都会开始新的检查，不会沿用窗口的追踪记录。
 
 不带参数运行时打开检查窗口；只有明确传入 `--close` 才会不经确认直接关闭；无法识别的参数会报错退出，不执行任何动作。
 

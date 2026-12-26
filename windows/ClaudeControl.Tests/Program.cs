@@ -15,7 +15,7 @@ internal static class Tests
         if (!condition) throw new Exception("FAIL: " + message);
     }
     private static ProcessRecord P(int id, int parent, string path, string[]? arguments = null, long created = 1000, string sid = Sid, int session = 1) =>
-        new(id, parent, created, sid, session, path, arguments ?? []);
+        new(id, parent, created, sid, session, path, arguments ?? [], PublisherVerified: true);
     private static Snapshot S(params ProcessRecord[] processes) => new(processes.ToDictionary(p => p.Id), []);
 
     public static int Run()
@@ -42,6 +42,17 @@ internal static class Tests
             Assert(ProcessRules.RootKind(P(10, 1, path)) is not null, "detect exact executable " + path);
         foreach (string path in new[] { @"C:\notes\Claude\editor.exe", @"C:\bin\claude-helper.exe", @"C:\bin\claude.exe.bak", @"C:\ClaudeControl.exe", @"C:\Google\Chrome\chrome.exe" })
             Assert(ProcessRules.RootKind(P(10, 1, path, ["program", "claude"])) is null, "exclude unrelated executable " + path);
+        foreach (string name in new[] { @"C:\bin\claude.exe", @"C:\Programs\Claude\Claude Helper.exe", @"C:\bin\Claude" })
+        {
+            var unsigned = P(10, 1, name) with { PublisherVerified = false };
+            Assert(ProcessRules.RootKind(unsigned) is null && ProcessRules.RootWarning(unsigned) is not null,
+                "an unverified native candidate cannot authorize a close");
+            var untrusted = new FakeSystem(S(unsigned));
+            var result = new Controller(untrusted).Close();
+            Assert(untrusted.Killed.Count == 0 && !result.ConfirmedClosed, "unsigned peer is warned about and left alone");
+        }
+        Assert(ProcessRules.RootKind(P(10, 1, @"C:\Program Files\WindowsApps\Claude_4.0.0.0_x64__pzs8sxrjxfjjc\app\Claude.exe")) == "Claude Desktop",
+            "verified MSIX desktop path");
         const string script = @"C:\Program Files\nodejs\node_modules\@anthropic-ai\claude-code\cli.js";
         foreach (string[] argv in new[] { new[] { "node.exe", script }, ["node.exe", "--enable-source-maps", script], ["node.exe", "--require", "module", script], ["node.exe", "--", script], ["node.exe", "node_modules/@anthropic-ai/claude-code/cli.js"] })
             Assert(ProcessRules.RootKind(P(10, 1, @"C:\node.exe", argv)) is not null, "detect true Node script entry");
@@ -146,6 +157,8 @@ internal static class Tests
         var uncertainAncestor = new FakeSystem(new Snapshot(S(root).Processes, ["ancestor unreadable"], false));
         close = new Controller(uncertainAncestor).Close();
         Assert(uncertainAncestor.Killed.Count == 0 && close.Remaining.Count == 1, "incomplete ancestor protection forbids all close actions");
+        CoworkServiceTests.TestBlockedClose(uncertainAncestor, Assert);
+        CoworkServiceTests.TestBlockedClose(new FakeSystem(S(root)) { DuringGrace = new Snapshot(S(root).Processes, [], false) }, Assert);
         var protectedSystem = new FakeSystem(S(root, P(90, 10, @"C:\ClaudeControl.exe"), child));
         close = new Controller(protectedSystem).Close();
         Assert(close.Remaining.Count == 1 && protectedSystem.Killed.Count == 0 && close.Warnings.Count > 0, "ancestor stays visible and is never killed");
@@ -159,20 +172,63 @@ internal static class Tests
         Assert(close.Remaining.Count == 0 && close.Warnings.Count > 0, "transient failure remains reported even after retry succeeds");
 
         var detached = child with { ParentId = 1, Kind = "Claude 子进程" };
-        var detachedSystem = new FakeSystem(S(detached));
-        Assert(new Controller(detachedSystem).Check().Remaining.Count == 0, "fresh root scan cannot rediscover a detached arbitrary child");
-        check = new Controller(detachedSystem).Check([detached]);
+        var detachedSystem = new FakeSystem(S(root, child));
+        var session = new Controller(detachedSystem);
+        session.Check();
+        detachedSystem.SetSnapshot(S(detached));
+        Assert(new Controller(detachedSystem).Check().Remaining.Count == 0, "new session cannot rediscover a detached arbitrary child");
+        check = session.Check();
         Assert(check.Remaining.Count == 1 && check.Remaining[0].SameIdentity(detached) && detachedSystem.Killed.Count == 0,
-            "post-service read-only check retains a captured detached child without terminating it");
-        var replacedChild = new FakeSystem(S(detached with { Created = detached.Created + 1 }));
-        Assert(new Controller(replacedChild).Check([detached]).Remaining.Count == 0 && replacedChild.Killed.Count == 0,
-            "post-service check drops a reused child PID without treating replacement as a target");
-        var unreadableChild = new FakeSystem(new Snapshot(new Dictionary<int, ProcessRecord>(), ["child unreadable"], true, new HashSet<int> { detached.Id }));
-        check = new Controller(unreadableChild).Check([detached]);
-        Assert(check.Remaining.Count == 1 && !check.ConfirmedClosed, "post-service read failure preserves the captured child and prevents false zero");
-        var foreignTracked = new FakeSystem(S());
-        new Controller(foreignTracked).Check([detached with { OwnerSid = "other" }, root with { SessionId = 2 }]);
-        Assert(foreignTracked.CapturedTracked.Count == 0, "post-service tracking does not widen original user/session scope");
+            "same-window recheck retains a detached worker without terminating it");
+        Assert(session.Close().ConfirmedClosed && detachedSystem.Killed.SequenceEqual([child.Id]),
+            "same-window close rechecks the detached child between preview and click");
+
+        var replacedChild = new FakeSystem(S(root, child));
+        session = new Controller(replacedChild);
+        session.Check();
+        replacedChild.SetSnapshot(S(detached with { Created = detached.Created + 1 }));
+        Assert(session.Close().Remaining.Count == 0 && replacedChild.Killed.Count == 0,
+            "reused worker PID cannot authorize closing the replacement");
+
+        var unreadableChild = new FakeSystem(S(root, child));
+        session = new Controller(unreadableChild);
+        session.Check();
+        unreadableChild.SetSnapshot(new Snapshot(new Dictionary<int, ProcessRecord>(), ["child unreadable"], true, new HashSet<int> { detached.Id }));
+        check = session.Check();
+        Assert(check.Remaining.Count == 1 && !check.ConfirmedClosed, "read failure retains the tracked worker");
+        unreadableChild.SetSnapshot(S(detached));
+        Assert(session.Close().ConfirmedClosed && unreadableChild.Killed.SequenceEqual([child.Id]),
+            "recovered identity survives a failed read in a previous action");
+        var foreignTracked = new FakeSystem(S(detached with { OwnerSid = "other" }, root with { SessionId = 2 }));
+        session = new Controller(foreignTracked);
+        session.Check();
+        session.Close();
+        Assert(foreignTracked.CapturedTracked.Count == 0, "session tracking never widens the original scope");
+
+        foreach (int id in new[] {root.Id, 30})
+        {
+            var launched = root with { Id = id, Created = root.Created + 1 };
+            var duringClose = new FakeSystem(S(root)) { DuringGrace = S(launched) };
+            session = new Controller(duringClose);
+            close = session.Close();
+            Assert(!close.ConfirmedClosed && close.Remaining.Single().SameIdentity(launched) && duringClose.Killed.Count == 0,
+                "an app that starts during shutdown stays visible, including after PID reuse");
+            Assert(session.Close().ConfirmedClosed && duringClose.Killed.SequenceEqual([id]),
+                "a separate retry can explicitly close the relaunched app");
+        }
+        var respawn = new FakeSystem(S(root)) { LateRestart = S(root with { Id = 30, Created = 3000 }) };
+        close = new Controller(respawn).Close();
+        Assert(!close.ConfirmedClosed && close.Remaining.Single().Id == 30 && respawn.Killed.SequenceEqual([root.Id]),
+            "late restart is reported and receives no automatic termination");
+        var sameName = new FakeSystem(S(root, child));
+        session = new Controller(sameName);
+        session.Check();
+        sameName.SetSnapshot(S(root with { PublisherVerified = false }));
+        close = session.Close();
+        Assert(!close.ConfirmedClosed && sameName.Killed.Count == 0, "stale publisher result cannot authorize termination");
+        var runtime = P(40, 1, @"C:\node.exe", ["node", @"C:\node_modules\@anthropic-ai\claude-code\cli.js", "private"]);
+        var runtimeCheck = new Controller(new FakeSystem(S(runtime))).Check();
+        Assert(runtimeCheck.Remaining.Single().Arguments.Count == 0, "no raw arguments in session output");
     }
 
     private static void NativeIntegration()
@@ -206,7 +262,10 @@ internal static class Tests
                     Assert(Path.GetFileName(identity.ImagePath) == name, "native executable path");
                     Snapshot snapshot = system.Capture();
                     Assert(snapshot.Processes.TryGetValue(owned.Id, out var captured) && identity.SameIdentity(captured), "WMI snapshot joins real identity");
-                    Assert(ProcessRules.RootKind(snapshot.Processes[owned.Id]) is not null, "native exact name/script detection");
+                    if (name == "claude.exe")
+                        Assert(ProcessRules.RootKind(snapshot.Processes[owned.Id]) is null &&
+                            snapshot.Warnings.Any(w => w.Contains($"PID {owned.Id}")), "renamed fixture has no Anthropic publisher");
+                    else Assert(ProcessRules.RootKind(snapshot.Processes[owned.Id]) is not null, "native script detection");
                     if (name == "node.exe")
                         Assert(snapshot.Processes[owned.Id].Arguments.Count == 3 && snapshot.Processes[owned.Id].Arguments[1] == @"C:\fixture path\node_modules\@anthropic-ai\claude-code\cli.js", "CommandLineToArgvW preserves actual quoted script entry");
                     Assert(system.Terminate(identity with { Created = identity.Created + 1 }) is null && !owned.HasExited, "native mismatch does not terminate");
@@ -267,6 +326,10 @@ internal static class Tests
     private sealed class FakeSystem(Snapshot snapshot) : IProcessSystem
     {
         private Snapshot state = snapshot;
+        public void SetSnapshot(Snapshot next) => state = next;
+        public Snapshot? DuringGrace { get; init; }
+        public Snapshot? LateRestart { get; init; }
+        private int observationDelays;
         public int CurrentId => 90;
         public string CurrentSid => Sid;
         public int CurrentSession => 1;
@@ -289,7 +352,11 @@ internal static class Tests
             state = new(values, state.Warnings, state.ProtectionComplete, state.UncertainIds);
             return null;
         }
-        public void Delay(TimeSpan duration) { }
+        public void Delay(TimeSpan duration)
+        {
+            if (duration == TimeSpan.FromMilliseconds(1200) && DuringGrace is not null) state = DuringGrace;
+            if (duration == TimeSpan.FromSeconds(1) && ++observationDelays == 2 && LateRestart is not null) state = LateRestart;
+        }
     }
 
     private sealed class RecoveringSystem(ProcessRecord root, ProcessRecord child) : IProcessSystem

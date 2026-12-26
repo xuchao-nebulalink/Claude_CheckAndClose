@@ -1,4 +1,5 @@
 using ClaudeControl.Core;
+using ClaudeControl.Windows;
 
 // This suite never creates a Windows backend, opens SCM, or starts/stops a real
 // service. Every status, STOP reply and delay comes from the in-memory fake.
@@ -27,6 +28,17 @@ internal static class CoworkServiceTests
 
     private static CoworkServiceResult Absent() => new(null, []);
 
+    public static void TestBlockedClose(IProcessSystem system, Action<bool, string> assert)
+    {
+        var service = new FakeSystem(Result(CoworkServiceState.Running));
+        var operations = new WindowsOperations(new Controller(system), service);
+        DesktopResult result = operations.CloseAsync().GetAwaiter().GetResult();
+        assert(!result.ConfirmedClosed && !result.Processes.ProtectionComplete && result.Warnings.Count > 0,
+            "unverified ancestry cannot give an all-clear");
+        assert(service.InspectCalls == 1 && service.StopCalls.Count == 0,
+            "blocked process actions also block shared service STOP");
+    }
+
     private static void ReadOnlyChecks(Action<bool, string> assert)
     {
         foreach (CoworkServiceState state in Enum.GetValues<CoworkServiceState>())
@@ -39,6 +51,10 @@ internal static class CoworkServiceTests
             assert(fake.StopCalls.Count == 0 && fake.Delays.Count == 0 && fake.InspectCalls == 1,
                 "Cowork check is a single read with no STOP or wait " + state);
         }
+        assert(Absent().Installed is false && Result(CoworkServiceState.Stopped).Installed is true,
+            "installation flag distinguishes absent from installed and stopped");
+        assert(new CoworkServiceResult(null, [], RequiresElevation: true).Installed is null,
+            "missing permissions cannot establish service absence");
         var absent = new FakeSystem(Absent());
         assert(new CoworkServiceController(absent).Check().ConfirmedStopped,
             "Cowork check accepts explicitly established service absence");
@@ -46,7 +62,7 @@ internal static class CoworkServiceTests
 
         var unreadable = new FakeSystem(new CoworkServiceResult(null, ["fixture: service query failed"]));
         CoworkServiceResult failed = new CoworkServiceController(unreadable).Check();
-        assert(!failed.ConfirmedStopped && failed.Warnings.Contains("fixture: service query failed"),
+        assert(failed.Installed is null && !failed.ConfirmedStopped && failed.Warnings.Contains("fixture: service query failed"),
             "Cowork failed query with no snapshot is not service absence");
     }
 

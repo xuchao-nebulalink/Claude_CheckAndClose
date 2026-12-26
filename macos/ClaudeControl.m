@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <libproc.h>
+#import <Security/Security.h>
 #import <sys/sysctl.h>
 #import <signal.h>
 #import <unistd.h>
@@ -15,6 +16,10 @@
 @property(copy) NSArray<NSString *> *arguments;
 @property(copy) NSString *reason;
 @property BOOL protectedFromTermination;
+@property BOOL unverified;
+#ifdef CC_TESTING
+@property(copy) NSString *fixtureIdentifier;
+#endif
 @end
 @implementation CCProcess
 @end
@@ -204,18 +209,78 @@ static NSString *CCUncertainNode(CCProcess *process, NSMutableArray *warnings) {
     return nil;
 }
 
+// Check the running code itself. Do not launch the executable or ask the network
+// for trust information. The identifier is meaningful only after team validation.
+static NSString *CCVerifiedIdentifier(CCProcess *process) {
+#ifdef CC_TESTING
+    if (process.fixtureIdentifier) return process.fixtureIdentifier;
+#endif
+    static SecRequirementRef publisher;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SecRequirementCreateWithString(CFSTR("anchor apple generic and certificate leaf[subject.OU] = \"Q6L2SF6YDW\""),
+                                       kSecCSDefaultFlags, &publisher);
+    });
+    if (!publisher) return nil;
+    NSDictionary *attributes = @{(__bridge NSString *)kSecGuestAttributePid: @(process.pid)};
+    SecCodeRef code = NULL;
+    if (SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attributes, kSecCSDefaultFlags, &code)) return nil;
+    CFDictionaryRef info = NULL;
+    if (SecCodeCheckValidity(code, kSecCSNoNetworkAccess, publisher) == errSecSuccess)
+        SecCodeCopySigningInformation(code, kSecCSDefaultFlags, &info);
+    CFRelease(code);
+    NSDictionary *metadata = CFBridgingRelease(info);
+    return metadata[(__bridge NSString *)kSecCodeInfoIdentifier];
+}
+
+static NSString *const CCDesktopID = @"com.anthropic.claudefordesktop";
+static NSString *const CCDuetID = @"com.anthropic.aibo.macOS";
+static NSString *const CCDesktopKind = @"Claude 桌面版";
+static NSString *const CCDuetKind = @"Claude Duet";
+static NSString *const CCCodeKind = @"Claude Code";
+static NSString *const CCChildKind = @"Claude 子进程";
+
+static NSString *CCNativeReason(CCProcess *process, NSMutableArray *warnings) {
+    NSString *path = process.path, *name = path.lastPathComponent.lowercaseString;
+    BOOL desktop = [path containsString:@"/Claude.app/Contents/"];
+    BOOL duet = [path containsString:@"/Claude Duet.app/Contents/"];
+    BOOL claudeName = [name isEqualToString:@"claude"];
+    BOOL aiboName = [name isEqualToString:@"aibo"];
+    NSString *home = NSHomeDirectory();
+    NSString *support = [home stringByAppendingPathComponent:@"Library/Application Support/Claude"];
+    BOOL code = CCUnder(path, [home stringByAppendingPathComponent:@".local/share/claude/versions"]) ||
+        CCUnder(path, [support stringByAppendingPathComponent:@"claude-code"]) ||
+        CCUnder(path, [support stringByAppendingPathComponent:@"claude-code-fixed"]) ||
+        CCUnder(path, [support stringByAppendingPathComponent:@"claude-code-spare"]);
+    if (!desktop && !duet && !code && !claudeName && !aiboName) return nil;
+    NSString *identifier = CCVerifiedIdentifier(process);
+    if (identifier.length) {
+        if ([identifier isEqualToString:CCDuetID]) return CCDuetKind;
+        if ([identifier isEqualToString:CCDesktopID]) return CCDesktopKind;
+        if ([identifier isEqualToString:@"com.anthropic.claude-code"]) return CCCodeKind;
+        // Helpers, including the crash reporter, can have their own identifiers.
+        if (duet && !aiboName) return CCDuetKind;
+        if (desktop && !claudeName) return CCDesktopKind;
+        if (code || (claudeName && [identifier.lowercaseString isEqualToString:@"claude"])) return CCCodeKind;
+    }
+    process.unverified = YES;
+    // Apps may exit while their signatures are being inspected.
+#ifdef CC_TESTING
+    if (!process.fixtureIdentifier)
+#endif
+    {
+        if (kill(process.pid, 0) < 0 && errno == ESRCH) return nil;
+    }
+    CCWarning(warnings, [NSString stringWithFormat:@"PID %d（%@）无法离线核实应用身份，已跳过。请手动确认该进程。",
+                         process.pid, path.lastPathComponent]);
+    return nil;
+}
+
 static NSString *CCRootReasonWithWarnings(CCProcess *process, NSMutableArray *warnings) {
     NSString *path = process.path;
-    NSString *home = NSHomeDirectory();
-    if (CCUnder(path, @"/Applications/Claude.app/Contents") ||
-        CCUnder(path, [home stringByAppendingPathComponent:@"Applications/Claude.app/Contents"]))
-        return @"Claude 桌面版";
-    if (CCUnder(path, [home stringByAppendingPathComponent:@"Library/Application Support/Claude/claude-code"]) ||
-        CCUnder(path, [home stringByAppendingPathComponent:@".local/share/claude/versions"]))
-        return @"Claude Code";
-    if ([path.lastPathComponent.lowercaseString isEqualToString:@"claude"])
-        return @"Claude Code";
-
+    process.unverified = NO;
+    NSString *native = CCNativeReason(process, warnings);
+    if (native || process.unverified) return native;
     NSString *name = path.lastPathComponent.lowercaseString;
     if (![@[@"node", @"nodejs", @"bun"] containsObject:name]) return nil;
     NSSet *optionsWithValue = [NSSet setWithArray:@[@"-r", @"--require", @"--import", @"--loader", @"--experimental-loader", @"--conditions", @"-C", @"--icu-data-dir", @"--openssl-config", @"--title", @"--redirect-warnings", @"--trace-event-categories", @"--trace-event-file-pattern", @"--env-file", @"--env-file-if-exists", @"--watch-path", @"--cpu-prof-dir", @"--cpu-prof-name", @"--heap-prof-dir", @"--heap-prof-name", @"--snapshot-blob", @"--report-directory", @"--report-filename", @"--inspect-port", @"--unhandled-rejections", @"--dns-result-order"]];
@@ -304,7 +369,13 @@ static void CCExpandWithWarnings(NSDictionary<NSNumber *, CCProcess *> *snapshot
             current = CCReadProcessWithWarnings(previous.pid, YES, warnings);
             if (!current) {
                 if (kill(previous.pid, 0) < 0 && errno == ESRCH) [targets removeObjectForKey:pid];
+                else previous.protectedFromTermination = YES;
                 continue;
+            }
+            // A record recovered outside the main snapshot needs the same trust check.
+            if (CCSame(previous, current)) {
+                CCNativeReason(current, warnings);
+                if (current.unverified) { [targets removeObjectForKey:pid]; continue; }
             }
         }
         if (!CCSame(previous, current)) { [targets removeObjectForKey:pid]; continue; }
@@ -315,6 +386,10 @@ static void CCExpandWithWarnings(NSDictionary<NSNumber *, CCProcess *> *snapshot
     }
     for (CCProcess *process in snapshot.allValues) {
         NSString *reason = CCRootReasonWithWarnings(process, warnings);
+        if (process.unverified) {
+            [targets removeObjectForKey:@(process.pid)];
+            continue;
+        }
         if (reason) {
             process.reason = reason;
             process.protectedFromTermination = CCIsProtected(protected, process.pid);
@@ -326,9 +401,9 @@ static void CCExpandWithWarnings(NSDictionary<NSNumber *, CCProcess *> *snapshot
         changed = NO;
         for (CCProcess *process in snapshot.allValues) {
             CCProcess *parent = targets[@(process.parent)];
-            if (!parent || parent.protectedFromTermination || !CCSame(parent, snapshot[@(parent.pid)]) ||
+            if (process.unverified || !parent || parent.protectedFromTermination || !CCSame(parent, snapshot[@(parent.pid)]) ||
                 !CCBornNotBefore(process, parent) || targets[@(process.pid)] || CCIsProtected(protected, process.pid)) continue;
-            process.reason = @"Claude 子进程";
+            process.reason = CCChildKind;
             process.protectedFromTermination = NO;
             targets[@(process.pid)] = process;
             changed = YES;
@@ -359,6 +434,8 @@ static NSArray<CCProcess *> *CCAlive(NSDictionary<NSNumber *, CCProcess *> *targ
 static void CCRefresh(NSMutableDictionary<NSNumber *, CCProcess *> *targets, NSMutableArray *warnings) {
     // Retain exited parents' captured children, and discover new children before a signal.
     CCExpandWithWarnings(CCSnapshotWithWarnings(warnings), targets, warnings);
+    // Only identities and display metadata survive between UI actions.
+    for (CCProcess *process in targets.allValues) process.arguments = @[];
 }
 
 static NSUInteger CCClosableCount(NSArray<CCProcess *> *processes) {
@@ -367,12 +444,28 @@ static NSUInteger CCClosableCount(NSArray<CCProcess *> *processes) {
     return count;
 }
 
-static void CCWait(NSMutableDictionary<NSNumber *, CCProcess *> *targets, NSTimeInterval seconds, NSMutableArray *warnings) {
+// Refreshes may discover new launches or PID replacements. They are visible in
+// the results, but only an identity selected for this action may be signalled.
+static BOOL CCEligible(CCProcess *expected, CCProcess *current) {
+    return CCSame(expected, current) && !current.protectedFromTermination &&
+        current.path.length && [expected.path isEqualToString:current.path];
+}
+
+static void CCWait(NSMutableDictionary<NSNumber *, CCProcess *> *targets,
+                   NSDictionary<NSNumber *, CCProcess *> *eligible,
+                   NSTimeInterval seconds, NSMutableArray *warnings) {
+    if (!eligible.count) return;
     NSDate *end = [NSDate dateWithTimeIntervalSinceNow:seconds];
     while (end.timeIntervalSinceNow > 0) {
-        CCRefresh(targets, warnings);
-        if (CCClosableCount(CCAliveWithWarnings(targets, warnings)) == 0) return;
+        // Let a signalled process finish teardown before querying argv again.
+        // KERN_PROCARGS2 can return EINVAL while the PID is still present.
         [NSThread sleepForTimeInterval:0.15];
+        CCRefresh(targets, warnings);
+        BOOL waiting = NO;
+        for (CCProcess *process in CCAliveWithWarnings(targets, warnings)) {
+            if (CCEligible(eligible[@(process.pid)], process)) { waiting = YES; break; }
+        }
+        if (!waiting) return;
     }
 }
 
@@ -396,18 +489,30 @@ static NSArray<CCProcess *> *CCSignalOrder(NSArray<CCProcess *> *alive,
     }];
 }
 
-static void CCSignal(NSMutableDictionary<NSNumber *, CCProcess *> *targets, int value,
-                     NSMutableArray<NSString *> *errors, NSMutableArray *warnings) {
+static NSDictionary<NSNumber *, CCProcess *> *CCSignal(
+    NSMutableDictionary<NSNumber *, CCProcess *> *targets,
+    NSDictionary<NSNumber *, CCProcess *> *eligible, int value,
+    NSMutableArray<NSString *> *errors, NSMutableArray *warnings) {
+    if (!eligible.count) return @{};
+    NSMutableDictionary *sent = [NSMutableDictionary dictionary];
     CCRefresh(targets, warnings);
     // Children first reduces orphaning when their parent exits after a signal.
     for (CCProcess *process in CCSignalOrder(CCAliveWithWarnings(targets, warnings), targets)) {
-        if (process.protectedFromTermination) continue;
+        if (!CCEligible(eligible[@(process.pid)], process)) continue;
         // Check PID + UID + birth time immediately before signalling (PID reuse).
-        if (!CCSame(process, CCReadProcessWithWarnings(process.pid, NO, warnings))) continue;
-        if (kill(process.pid, value) != 0 && errno != ESRCH) {
+        CCProcess *now = CCReadProcessWithWarnings(process.pid, NO, warnings);
+        if (!CCSame(process, now)) continue;
+        if (!now.path.length || ![process.path isEqualToString:now.path]) {
+            CCWarning(warnings, [NSString stringWithFormat:@"PID %d 的程序路径已变化或无法确认，已跳过本次信号。", process.pid]);
+            continue;
+        }
+        if (kill(process.pid, value) == 0) {
+            sent[@(process.pid)] = process;
+        } else if (errno != ESRCH) {
             [errors addObject:[NSString stringWithFormat:@"PID %d：%s", process.pid, strerror(errno)]];
         }
     }
+    return sent;
 }
 
 static NSDictionary *CCResult(NSArray<CCProcess *> *processes, NSUInteger before, NSArray *errors, NSArray *warnings) {
@@ -417,152 +522,94 @@ static NSDictionary *CCResult(NSArray<CCProcess *> *processes, NSUInteger before
                           @"type": process.reason ?: @"Claude", @"executable": process.path ?: @"",
                           @"protected": process.protectedFromTermination ? @YES : @NO}];
     }
+    BOOL confirmed = processes.count == 0 && errors.count == 0 && warnings.count == 0;
     return @{@"initial_count": @(before), @"remaining_count": @(processes.count),
              @"protected_count": @(processes.count - CCClosableCount(processes)),
              @"closable_count": @(CCClosableCount(processes)),
              @"scan_complete": warnings.count == 0 ? @YES : @NO,
-             @"success": processes.count == 0 && errors.count == 0 && warnings.count == 0 ? @YES : @NO,
+             @"success": @(confirmed), @"confirmed_closed": @(confirmed), @"network_isolation": @NO,
              @"scope": @"current_user", @"processes": rows, @"errors": errors ?: @[],
              @"warnings": warnings ?: @[]};
 }
 
-static NSDictionary *CCCheck(void) {
-    NSMutableDictionary *targets = [NSMutableDictionary dictionary];
+static NSDictionary *CCCheckTracked(NSMutableDictionary<NSNumber *, CCProcess *> *targets) {
     NSMutableArray *warnings = [NSMutableArray array];
     CCRefresh(targets, warnings);
     NSArray *alive = CCAliveWithWarnings(targets, warnings);
     return CCResult(alive, alive.count, @[], warnings);
 }
 
-static NSDictionary *CCClose(void) {
-    NSMutableDictionary *targets = [NSMutableDictionary dictionary];
+static NSDictionary *CCCheck(void) {
+    return CCCheckTracked([NSMutableDictionary dictionary]);
+}
+
+// Observe only. Newly restarted apps should be shown for an explicit retry.
+static void CCObserveRestarts(NSMutableDictionary<NSNumber *, CCProcess *> *targets, NSMutableArray *warnings) {
+    for (NSUInteger pass = 0; pass < 3; pass++) {
+        [NSThread sleepForTimeInterval:pass == 0 ? 0.5 : 1.0];
+        CCRefresh(targets, warnings);
+    }
+}
+
+static NSDictionary *CCCloseTracked(NSMutableDictionary<NSNumber *, CCProcess *> *targets) {
     NSMutableArray *errors = [NSMutableArray array];
     NSMutableArray *warnings = [NSMutableArray array];
     CCRefresh(targets, warnings);
     NSArray *initial = CCAliveWithWarnings(targets, warnings);
     NSUInteger before = initial.count;
-    // Only ask already-running Claude applications to quit; never launch Claude to quit it.
-    for (NSRunningApplication *application in [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.anthropic.claudefordesktop"]) {
-        CCProcess *captured = targets[@(application.processIdentifier)];
-        if (captured && !captured.protectedFromTermination &&
-            CCSame(captured, CCReadProcessWithWarnings(captured.pid, NO, warnings))) [application terminate];
+    NSMutableDictionary *eligible = [NSMutableDictionary dictionary];
+    for (CCProcess *process in initial) {
+        if (!process.protectedFromTermination && process.path.length) eligible[@(process.pid)] = process;
     }
-    if (CCClosableCount(initial)) CCWait(targets, 2.0, warnings);
-    CCSignal(targets, SIGTERM, errors, warnings);
-    CCWait(targets, 3.0, warnings);
-    CCSignal(targets, SIGKILL, errors, warnings);
-    CCWait(targets, 0.8, warnings);
-    // Allow a short interval to detect an immediately respawned process.
-    [NSThread sleepForTimeInterval:0.5];
-    CCRefresh(targets, warnings);
+    // Only ask already-running Claude applications to quit; never launch Claude to quit it.
+    BOOL askedToQuit = NO;
+    for (NSString *appID in @[CCDesktopID, CCDuetID]) {
+        for (NSRunningApplication *application in [NSRunningApplication runningApplicationsWithBundleIdentifier:appID]) {
+            CCProcess *captured = eligible[@(application.processIdentifier)];
+            if (captured && !captured.protectedFromTermination &&
+                [captured.reason isEqualToString:[appID isEqualToString:CCDuetID] ? CCDuetKind : CCDesktopKind] &&
+                CCEligible(captured, CCReadProcessWithWarnings(captured.pid, NO, warnings))) {
+                if ([application terminate]) askedToQuit = YES;
+            }
+        }
+    }
+    if (askedToQuit) CCWait(targets, eligible, 2.0, warnings);
+    NSDictionary *requested = CCSignal(targets, eligible, SIGTERM, errors, warnings);
+    CCWait(targets, requested, 3.0, warnings);
+    // Never escalate a newly discovered identity straight to SIGKILL.
+    NSDictionary *forced = CCSignal(targets, requested, SIGKILL, errors, warnings);
+    CCWait(targets, forced, 0.8, warnings);
+    CCObserveRestarts(targets, warnings);
     NSArray *remaining = CCAliveWithWarnings(targets, warnings);
     return CCResult(remaining, before, errors, warnings);
 }
 
+static NSDictionary *CCClose(void) {
+    return CCCloseTracked([NSMutableDictionary dictionary]);
+}
+
 static NSString *CCDetails(NSDictionary *result) {
     NSMutableArray *lines = [NSMutableArray array];
-    for (NSDictionary *row in result[@"processes"]) {
-        [lines addObject:[NSString stringWithFormat:@"PID %@ · %@%@\n%@", row[@"pid"], row[@"type"],
-                          [row[@"protected"] boolValue] ? @"（工具的祖先进程，已保护）" : @"", row[@"executable"]]];
-    }
     [lines addObjectsFromArray:result[@"errors"] ?: @[]];
     [lines addObjectsFromArray:result[@"warnings"] ?: @[]];
+    for (NSDictionary *row in result[@"processes"]) {
+        [lines addObject:[NSString stringWithFormat:@"PID %@ · %@%@\n%@", row[@"pid"], row[@"type"],
+                          [row[@"protected"] boolValue] ? @"（已保护）" : @"", row[@"executable"]]];
+    }
     return [lines componentsJoinedByString:@"\n\n"];
 }
 
-static void CCShowResult(NSDictionary *result, BOOL closed) {
-    NSUInteger count = [result[@"remaining_count"] unsignedIntegerValue];
-    NSUInteger protectedCount = [result[@"protected_count"] unsignedIntegerValue];
-    BOOL incomplete = ![result[@"scan_complete"] boolValue];
-    BOOL failed = [result[@"errors"] count] > 0;
-    NSAlert *alert = [NSAlert new];
-    alert.alertStyle = count || incomplete || failed ? NSAlertStyleWarning : NSAlertStyleInformational;
-    if (incomplete || failed) {
-        alert.messageText = @"检查未完整完成";
-        alert.informativeText = [NSString stringWithFormat:@"已识别 %lu 个 Claude 进程；部分信息读取或关闭失败，不能据此确认已全部关闭。请查看详情。", (unsigned long)count];
-    } else if (protectedCount) {
-        alert.messageText = @"Claude 仍有受保护进程运行";
-        alert.informativeText = [NSString stringWithFormat:@"发现 %lu 个进程，其中 %lu 个是启动本工具的祖先进程。为保护当前终端，未结束这些进程，也未沿它们扩展子任务。请从 Finder 独立打开本工具。", (unsigned long)count, (unsigned long)protectedCount];
-        NSUInteger closable = [result[@"closable_count"] unsignedIntegerValue];
-        if (closable) alert.informativeText = [alert.informativeText stringByAppendingFormat:@"\n\n如果现在点击“%@”，只会结束其余 %lu 个进程，受保护的进程会继续运行。", closed ? @"重试关闭" : @"一键关闭", (unsigned long)closable];
-    } else if (closed) {
-        alert.messageText = count ? @"Claude 仍有进程运行" : @"Claude 已关闭";
-        alert.informativeText = count ? [NSString stringWithFormat:@"复查发现 %lu 个进程。可重试关闭，或查看下方详情。", (unsigned long)count] :
-            ([result[@"initial_count"] unsignedIntegerValue] ? @"关闭完成，复查未检测到 Claude 进程。" : @"当前未检测到 Claude 进程，无需关闭。");
-    } else {
-        alert.messageText = count ? [NSString stringWithFormat:@"Claude 正在运行：%lu 个进程", (unsigned long)count] : @"未检测到 Claude 进程";
-        alert.informativeText = count ? @"下方列出了 Claude 及其子进程。点击“一键关闭”会结束正在进行的 Claude 任务，请先保存工作。" : @"本次检查未发现当前用户的可识别 Claude 桌面版或 Claude Code 进程。";
+static NSDictionary *CCGroupCounts(NSDictionary *result) {
+    NSMutableDictionary *counts = [NSMutableDictionary dictionary];
+    for (NSDictionary *row in result[@"processes"]) {
+        NSString *type = row[@"type"];
+        NSString *key = [type hasPrefix:CCCodeKind] ? CCCodeKind : type;
+        counts[key] = @([counts[key] unsignedIntegerValue] + 1);
     }
-    if (!count) alert.informativeText = [alert.informativeText stringByAppendingString:@"\n\n范围仅限当前用户可识别的本地进程；不包括 Cowork 虚拟机、系统服务、网页或远程任务，不提供网络隔离。"];
-    [alert addButtonWithTitle:@"知道了"];
-    if ([result[@"closable_count"] unsignedIntegerValue]) [alert addButtonWithTitle:closed ? @"重试关闭" : @"一键关闭"];
-    NSString *details = CCDetails(result);
-    if (details.length) {
-        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 520, 180)];
-        scroll.hasVerticalScroller = YES;
-        scroll.borderType = NSBezelBorder;
-        NSTextView *text = [[NSTextView alloc] initWithFrame:scroll.bounds];
-        text.editable = NO;
-        text.font = [NSFont systemFontOfSize:12];
-        text.textContainerInset = NSMakeSize(8, 8);
-        text.string = details;
-        scroll.documentView = text;
-        alert.accessoryView = scroll;
-    }
-    [NSApp activateIgnoringOtherApps:YES];
-    if ([alert runModal] == NSAlertSecondButtonReturn) {
-        // Dispatch another close after the result dialog has left its modal loop.
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"CCCloseRequested" object:nil];
-    } else {
-        [NSApp terminate:nil];
-    }
+    return counts;
 }
 
-@interface CCDelegate : NSObject <NSApplicationDelegate>
-@property BOOL close;
-@property(strong) NSWindow *progress;
-@end
-@implementation CCDelegate
-- (void)applicationDidFinishLaunching:(NSNotification *)notification {
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(closeRequested:) name:@"CCCloseRequested" object:nil];
-    [self run];
-}
-- (void)closeRequested:(NSNotification *)notification { self.close = YES; [self run]; }
-- (void)run {
-    self.progress = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 380, 110) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
-    self.progress.title = @"Claude 一键工具";
-    NSTextField *label = [NSTextField labelWithString:self.close ? @"正在关闭 Claude 并检查残留进程…" : @"正在检查 Claude 进程…"];
-    label.frame = NSMakeRect(24, 58, 340, 24);
-    [self.progress.contentView addSubview:label];
-    NSProgressIndicator *spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(24, 24, 330, 14)];
-    spinner.style = NSProgressIndicatorStyleBar;
-    spinner.indeterminate = YES;
-    [spinner startAnimation:nil];
-    [self.progress.contentView addSubview:spinner];
-    [self.progress center];
-    [self.progress makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
-    BOOL close = self.close;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @autoreleasepool {
-            NSDictionary *result;
-            @try { result = close ? CCClose() : CCCheck(); }
-            @catch (NSException *exception) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [self.progress orderOut:nil];
-                    NSAlert *alert = [NSAlert new];
-                    alert.messageText = @"无法完成进程检查";
-                    alert.informativeText = exception.reason ?: @"请稍后重试。";
-                    [alert runModal];
-                    [NSApp terminate:nil];
-                });
-                return;
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{ [self.progress orderOut:nil]; CCShowResult(result, close); });
-        }
-    });
-}
-@end
+#import "ControlWindow.m"
 
 typedef NS_ENUM(NSInteger, CCMode) { CCModeCheck, CCModeClose, CCModeStatus, CCModeInvalid };
 
@@ -600,7 +647,7 @@ int main(int argc, const char *argv[]) {
         }
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        CCDelegate *delegate = [CCDelegate new];
+        __attribute__((objc_precise_lifetime)) CCDelegate *delegate = [CCDelegate new];
         delegate.close = mode == CCModeClose;
         NSApp.delegate = delegate;
         [NSApp run];

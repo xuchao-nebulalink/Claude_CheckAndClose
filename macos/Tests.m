@@ -22,6 +22,7 @@ static CCProcess *Fixture(pid_t pid, pid_t parent, NSString *path, NSArray *argu
     process.path = path;
     process.arguments = arguments ?: @[];
     process.reason = @"";
+    process.fixtureIdentifier = [path containsString:@"/Claude.app/Contents/"] ? CCDesktopID : @"";
     return process;
 }
 
@@ -38,7 +39,9 @@ static void TestMatching(void) {
         @"/custom/bin/claude"
     ];
     for (NSString *path in positivePaths) {
-        T(CCRootReason(Fixture(100001, 1, path, nil)) != nil, [@"Recognizes " stringByAppendingString:path]);
+        CCProcess *signedProcess = Fixture(100001, 1, path, nil);
+        if (!signedProcess.fixtureIdentifier.length) signedProcess.fixtureIdentifier = @"com.anthropic.claude-code";
+        T(CCRootReason(signedProcess) != nil, [@"Recognizes " stringByAppendingString:path]);
     }
     NSArray *negativePaths = @[
         @"/Applications/Claude.app.bak/Contents/MacOS/other",
@@ -96,6 +99,35 @@ static void TestMatching(void) {
       @"Non-runtime executable ignores script-like arguments");
     T(CCRootReason(Fixture(100001, 1, @"/usr/local/bin/bun", @[@"bun", script])) != nil,
       @"Recognizes Bun script entry");
+}
+
+static void TestNativeIdentity(void) {
+    NSArray *paths = @[@"/Applications/Claude Duet.app/Contents/MacOS/Aibo",
+                       @"/Applications/Claude Duet.app/Contents/XPCServices/AiboComputerUseHelper.xpc/Contents/MacOS/AiboComputerUseHelper",
+                       @"/Applications/Claude.app/Contents/MacOS/Claude", @"/tmp/claude", @"/tmp/Aibo"];
+    for (NSString *path in paths) {
+        CCProcess *process = Fixture(100003, 1, path, nil);
+        process.fixtureIdentifier = @"";
+        NSMutableArray *warnings = [NSMutableArray array];
+        T(!CCRootReasonWithWarnings(process, warnings) && warnings.count == 1, @"Unverified namesake is skipped and reported");
+        NSMutableDictionary *targets = [NSMutableDictionary dictionary];
+        CCExpandWithWarnings(@{@(process.pid): process}, targets, warnings);
+        T(!targets.count && warnings.count == 1, @"Cannot turn a failed native identity check into a target");
+    }
+    CCProcess *duet = Fixture(100004, 1, paths[0], nil);
+    duet.fixtureIdentifier = CCDuetID;
+    CCProcess *helper = Fixture(100005, 1, paths[1], nil);
+    helper.fixtureIdentifier = @"com.anthropic.aibo.macOS.helper";
+    T([CCRootReason(duet) isEqualToString:CCDuetKind] && [CCRootReason(helper) isEqualToString:CCDuetKind],
+      @"Duet and a detached signed helper are classified together");
+    duet.fixtureIdentifier = @"other.signed.application";
+    T(!CCRootReason(duet), @"Aibo main executable must have the Duet identifier");
+    for (NSString *dir in @[@"claude-code-fixed", @"claude-code-spare"]) {
+        NSString *path = [NSHomeDirectory() stringByAppendingFormat:@"/Library/Application Support/Claude/%@/a/program",dir];
+        CCProcess *code = Fixture(100006, 1, path, nil);
+        code.fixtureIdentifier = @"com.anthropic.claude-code";
+        T([CCRootReason(code) isEqualToString:CCCodeKind], @"Signed bundled CLI in fixed and spare directories");
+    }
 }
 
 static void TestScriptSymlinks(void) {
@@ -409,7 +441,9 @@ static void TestOwnedProcess(void) {
         fake.seconds = identity.seconds + 1;
         fake.microseconds = identity.microseconds;
         T(!CCSame(fake, CCReadProcess(child, NO)), @"Identity guard refuses an altered birth time");
-        T(CCRootReason(identity) != nil, @"Real executable detection recognizes the test CLI name");
+        NSMutableArray *identityWarnings = [NSMutableArray array];
+        T(!CCRootReasonWithWarnings(identity, identityWarnings) && identityWarnings.count == 1,
+          @"A real unsigned namesake cannot become a target");
         if (CCSame(identity, CCReadProcess(child, NO))) {
             T(kill(child, SIGTERM) == 0, @"Signals only the test child with verified identity");
         }
@@ -518,6 +552,7 @@ int main(void) {
     @autoreleasepool {
         TestEntryModes();
         TestMatching();
+        TestNativeIdentity();
         TestScriptSymlinks();
         TestIdentity();
         TestDescendants();

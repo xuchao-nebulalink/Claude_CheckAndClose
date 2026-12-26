@@ -10,10 +10,10 @@ internal sealed record DesktopResult(ControlResult Processes, CoworkServiceResul
 {
     public IReadOnlyList<string> Warnings => Processes.Warnings.Concat(Service.Warnings)
         .Concat(OperationWarnings).Distinct().ToArray();
-    public bool ConfirmedClosed => Processes.Remaining.Count == 0 && Service.ConfirmedStopped && Warnings.Count == 0;
+    public bool ConfirmedClosed => Processes.ConfirmedClosed && Service.ConfirmedStopped && Warnings.Count == 0;
 }
 
-internal static class WindowsOperations
+internal sealed class WindowsOperations(Controller? processController = null, ICoworkServiceSystem? serviceSystem = null)
 {
     // The elevated entry point accepts no service name, PID, path or output file.
     public const string ServiceHelperArgument = "--stop-cowork-service";
@@ -21,16 +21,24 @@ internal static class WindowsOperations
     public static bool IsAdministrator() => new WindowsPrincipal(WindowsIdentity.GetCurrent())
         .IsInRole(WindowsBuiltInRole.Administrator);
 
-    public static DesktopResult Check() => new(new Controller(new WindowsProcessSystem()).Check(),
-        new CoworkServiceController(new CoworkServiceSystem()).Check(), []);
+    private readonly CoworkServiceController serviceController = new(serviceSystem ?? new CoworkServiceSystem());
+    private Controller? controller = processController;
+    private Controller Processes => controller ??= new Controller(new WindowsProcessSystem());
 
-    public static async Task<DesktopResult> CloseAsync()
+    public DesktopResult Check() => new(Processes.Check(), serviceController.Check(), []);
+
+    public async Task<DesktopResult> CloseAsync()
     {
         // Keep process management in the original user's unelevated application.
         // UAC can use a different administrator account; the helper must never
         // rescan or terminate that account's ordinary processes.
-        ControlResult processes = await Task.Run(() => new Controller(new WindowsProcessSystem()).Close());
-        var serviceController = new CoworkServiceController(new CoworkServiceSystem());
+        ControlResult processes = await Task.Run(() => Processes.Close());
+        if (!processes.ProtectionComplete)
+        {
+            // The process adapter promised to stop taking actions. This includes
+            // service control and launching the elevation helper.
+            return new(processes, await Task.Run(serviceController.Check), ["进程保护范围未确认，仅查询 Cowork 服务，未请求停止。"]);
+        }
         CoworkServiceResult service = await Task.Run(serviceController.Close);
         var warnings = new List<string>();
         if (service.RequiresElevation && !IsAdministrator())
@@ -41,7 +49,7 @@ internal static class WindowsOperations
         }
         // Check again in the original account after the service operation/UAC.
         // Preserve earlier failures rather than hiding them with a later zero.
-        ControlResult final = await Task.Run(() => new Controller(new WindowsProcessSystem()).Check(processes.Remaining));
+        ControlResult final = await Task.Run(() => Processes.Check());
         processes = final with { InitialCount = processes.InitialCount,
             Warnings = processes.Warnings.Concat(final.Warnings).Distinct().ToArray() };
         service = MergeFinalService(service, await Task.Run(serviceController.Check));

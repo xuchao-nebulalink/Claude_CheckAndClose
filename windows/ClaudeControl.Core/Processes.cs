@@ -1,7 +1,7 @@
 namespace ClaudeControl.Core;
 
 public sealed record ProcessRecord(int Id, int ParentId, long Created, string OwnerSid,
-    int SessionId, string ImagePath, IReadOnlyList<string> Arguments, string Kind = "")
+    int SessionId, string ImagePath, IReadOnlyList<string> Arguments, string Kind = "", bool PublisherVerified = false)
 {
     // The executable may change without a new process identity. Never match a PID alone.
     public bool SameIdentity(ProcessRecord? other) => other is not null && Id == other.Id &&
@@ -11,9 +11,9 @@ public sealed record ProcessRecord(int Id, int ParentId, long Created, string Ow
 public sealed record Snapshot(IReadOnlyDictionary<int, ProcessRecord> Processes, IReadOnlyList<string> Warnings,
     bool ProtectionComplete = true, IReadOnlySet<int>? UncertainIds = null);
 public sealed record ControlResult(int InitialCount, IReadOnlyList<ProcessRecord> Remaining,
-    IReadOnlyList<string> Warnings)
+    IReadOnlyList<string> Warnings, bool ProtectionComplete = true)
 {
-    public bool ConfirmedClosed => Remaining.Count == 0 && Warnings.Count == 0;
+    public bool ConfirmedClosed => ProtectionComplete && Remaining.Count == 0 && Warnings.Count == 0;
 }
 
 public interface IProcessSystem
@@ -45,21 +45,39 @@ public static class ProcessRules
 
     private sealed record Inspection(string? Kind, bool Ambiguous = false);
     public static string? RootKind(ProcessRecord process) => Inspect(process).Kind;
-    public static string? RootWarning(ProcessRecord process) => Inspect(process).Ambiguous ?
-        $"PID {process.Id} 的 Node/Bun 参数包含 Claude 脚本线索，但无法确定实际入口；未授权关闭，无法完整确认。" : null;
+    public static string? RootWarning(ProcessRecord process)
+    {
+        if (NativeCandidate(process.ImagePath) is not null && !process.PublisherVerified)
+            return $"PID {process.Id}（{FileName(process.ImagePath)}）无法离线核实 Anthropic 发布者，已跳过。请手动确认。";
+        return Inspect(process).Ambiguous ?
+            $"PID {process.Id} 的 Node/Bun 参数包含 Claude 脚本线索，但无法确定实际入口。未授权关闭，无法完整确认。" : null;
+    }
+
+    // A name or path is only a reason to inspect the signature.
+    public static string? NativeCandidate(string image)
+    {
+        string name = FileName(image);
+        string path = Normalize(image);
+        bool desktop = path.Contains(@"\AnthropicClaude\", StringComparison.OrdinalIgnoreCase) ||
+            path.Contains(@"\Programs\Claude\", StringComparison.OrdinalIgnoreCase) ||
+            path.Contains(@"\WindowsApps\Claude_", StringComparison.OrdinalIgnoreCase);
+        if (name.Equals("claude.exe", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("claude", StringComparison.OrdinalIgnoreCase))
+        {
+            if (path.Contains(@"\claude-code", StringComparison.OrdinalIgnoreCase) ||
+                path.Contains(@"\.local\share\claude\", StringComparison.OrdinalIgnoreCase)) return "Claude Code";
+            return desktop ? "Claude Desktop" : "Claude / Claude Code";
+        }
+        if (desktop && (name.StartsWith("Claude ", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("chrome_crashpad_handler.exe", StringComparison.OrdinalIgnoreCase))) return "Claude Desktop";
+        return null;
+    }
 
     private static Inspection Inspect(ProcessRecord process)
     {
         string name = FileName(process.ImagePath);
-        if (name.Equals("claude.exe", StringComparison.OrdinalIgnoreCase) ||
-            name.Equals("claude", StringComparison.OrdinalIgnoreCase)) return new("Claude / Claude Code");
-        string path = Normalize(process.ImagePath);
-        // Dedicated desktop installation directories. No command-line substring matching.
-        if ((path.Contains("\\AnthropicClaude\\", StringComparison.OrdinalIgnoreCase) ||
-             path.Contains("\\Programs\\Claude\\", StringComparison.OrdinalIgnoreCase)) &&
-            (name.StartsWith("Claude ", StringComparison.OrdinalIgnoreCase) || name.Equals("chrome_crashpad_handler.exe", StringComparison.OrdinalIgnoreCase)))
-            return new("Claude 桌面辅助进程");
-
+        if (NativeCandidate(process.ImagePath) is string kind)
+            return new(process.PublisherVerified ? kind : null);
         if (!new[] { "node.exe", "node", "bun.exe", "bun" }.Contains(name, StringComparer.OrdinalIgnoreCase)) return new(null);
         bool bun = name.Equals("bun.exe", StringComparison.OrdinalIgnoreCase) || name.Equals("bun", StringComparison.OrdinalIgnoreCase);
         bool bunRun = false;
@@ -143,6 +161,8 @@ public static class ProcessRules
         int self, string sid, int session)
     {
         var protectedIds = Protected(snapshot.Processes, self);
+        var unverified = snapshot.Processes.Values.Where(p => !p.PublisherVerified &&
+            NativeCandidate(p.ImagePath) is not null).Select(p => p.Id).ToHashSet();
         foreach (int pid in targets.Keys.ToArray())
         {
             if (!snapshot.Processes.TryGetValue(pid, out var current))
@@ -150,7 +170,7 @@ public static class ProcessRules
                 // A temporary read denial is not proof that a captured child has exited.
                 if (snapshot.UncertainIds?.Contains(pid) != true) targets.Remove(pid);
             }
-            else if (!targets[pid].SameIdentity(current)) targets.Remove(pid);
+            else if (unverified.Contains(pid) || !targets[pid].SameIdentity(current)) targets.Remove(pid);
             else targets[pid] = current with { Kind = targets[pid].Kind };
         }
         foreach (var process in snapshot.Processes.Values)
@@ -165,7 +185,7 @@ public static class ProcessRules
             changed = false;
             foreach (var process in snapshot.Processes.Values)
             {
-                if (targets.ContainsKey(process.Id) || protectedIds.Contains(process.Id) ||
+                if (targets.ContainsKey(process.Id) || protectedIds.Contains(process.Id) || unverified.Contains(process.Id) ||
                     process.OwnerSid != sid || process.SessionId != session ||
                     !targets.TryGetValue(process.ParentId, out var parent) ||
                     !snapshot.Processes.TryGetValue(parent.Id, out var currentParent) ||
@@ -179,60 +199,82 @@ public static class ProcessRules
 
 public sealed class Controller(IProcessSystem system)
 {
-    private Snapshot Refresh(Dictionary<int, ProcessRecord> targets)
+    // One instance per window. Track identities through checks, close, UAC and
+    // retries, without retaining any command-line arguments or writing to disk.
+    private readonly Dictionary<int, ProcessRecord> targets = [];
+
+    private Snapshot Refresh()
     {
         Snapshot snapshot = system.Capture(targets.Values.ToArray());
         ProcessRules.Expand(snapshot, targets, system.CurrentId, system.CurrentSid, system.CurrentSession);
-        return snapshot;
+        foreach (int id in targets.Keys.ToArray())
+            targets[id] = targets[id] with { Arguments = [] };
+        // Keep the session conservative even if an adapter supplies a candidate
+        // with no trust decision and forgets to attach the matching warning.
+        var warnings = snapshot.Processes.Values
+            .Where(p => p.SessionId == system.CurrentSession && p.OwnerSid == system.CurrentSid)
+            .Select(ProcessRules.RootWarning).OfType<string>();
+        if (!snapshot.ProtectionComplete && snapshot.Warnings.Count == 0)
+            warnings = warnings.Append("无法确认工具的祖先进程，已停止后续关闭操作。");
+        return snapshot with { Warnings = snapshot.Warnings.Concat(warnings).Distinct().ToArray() };
     }
 
-    public ControlResult Check(IReadOnlyCollection<ProcessRecord>? tracked = null)
+    public ControlResult Check()
     {
-        // A service/UAC operation can outlive a captured process's parent.
-        // Carry those identities into the read-only refresh rather than losing
-        // still-running descendants that a fresh root scan cannot rediscover.
-        var targets = (tracked ?? []).Where(p => p.OwnerSid == system.CurrentSid &&
-            p.SessionId == system.CurrentSession).ToDictionary(p => p.Id);
-        var snapshot = Refresh(targets);
-        return new(targets.Count, targets.Values.OrderBy(p => p.Id).ToArray(), snapshot.Warnings);
+        var snapshot = Refresh();
+        return new(targets.Count, targets.Values.OrderBy(p => p.Id).ToArray(), snapshot.Warnings, snapshot.ProtectionComplete);
     }
 
     public ControlResult Close()
     {
-        var targets = new Dictionary<int, ProcessRecord>();
         var warnings = new HashSet<string>();
-        Snapshot snapshot = Refresh(targets);
+        Snapshot snapshot = Refresh();
         int initial = targets.Count;
         foreach (string warning in snapshot.Warnings) warnings.Add(warning);
         if (!snapshot.ProtectionComplete)
-            return new(initial, targets.Values.OrderBy(p => p.Id).ToArray(), snapshot.Warnings);
-        // WM_CLOSE is directed only to identified target windows. Never send Ctrl+C to a shared console.
-        foreach (var target in targets.Values.ToArray())
+            return new(initial, targets.Values.OrderBy(p => p.Id).ToArray(), snapshot.Warnings, ProtectionComplete: false);
+        bool protectionComplete = true;
+        // Keep observing new launches, but this click applies only to verified
+        // identities present when closing began. A PID alone is insufficient.
+        var eligible = new List<ProcessRecord>();
+        var protectedIds = ProcessRules.Protected(snapshot.Processes, system.CurrentId);
+        foreach (var target in targets.Values)
         {
-            if (ProcessRules.Protected(snapshot.Processes, system.CurrentId).Contains(target.Id))
+            if (protectedIds.Contains(target.Id))
             {
                 warnings.Add($"PID {target.Id} 是本工具的祖先进程，已保护；请从桌面独立打开工具后再关闭。");
                 continue;
             }
+            if (!snapshot.Processes.ContainsKey(target.Id)) continue;
+            eligible.Add(target);
             string? error = system.RequestClose(target);
             if (error is not null) warnings.Add(error);
         }
-        if (targets.Count > 0) system.Delay(TimeSpan.FromMilliseconds(1200));
+        if (eligible.Count > 0) system.Delay(TimeSpan.FromMilliseconds(1200));
         for (int pass = 0; pass < 2; pass++)
         {
-            snapshot = Refresh(targets);
+            snapshot = Refresh();
             foreach (string warning in snapshot.Warnings) warnings.Add(warning);
-            if (!snapshot.ProtectionComplete) break;
-            foreach (var target in targets.Values.ToArray())
+            if (!snapshot.ProtectionComplete) { protectionComplete = false; break; }
+            protectedIds = ProcessRules.Protected(snapshot.Processes, system.CurrentId);
+            foreach (var target in eligible)
             {
-                if (ProcessRules.Protected(snapshot.Processes, system.CurrentId).Contains(target.Id)) continue;
+                if (protectedIds.Contains(target.Id) || !snapshot.Processes.ContainsKey(target.Id) ||
+                    !targets.TryGetValue(target.Id, out var current) || !target.SameIdentity(current) ||
+                    !string.Equals(target.ImagePath, current.ImagePath, StringComparison.OrdinalIgnoreCase)) continue;
                 string? error = system.Terminate(target);
                 if (error is not null) warnings.Add(error);
             }
             system.Delay(TimeSpan.FromMilliseconds(500));
         }
-        snapshot = Refresh(targets);
-        foreach (string warning in snapshot.Warnings) warnings.Add(warning);
-        return new(initial, targets.Values.OrderBy(p => p.Id).ToArray(), warnings.Order().ToArray());
+        // Observe late relaunches without sending any more window messages or kills.
+        for (int pass = 0; pass < 3; pass++)
+        {
+            if (pass != 0) system.Delay(TimeSpan.FromSeconds(1));
+            snapshot = Refresh();
+            protectionComplete &= snapshot.ProtectionComplete;
+            foreach (string warning in snapshot.Warnings) warnings.Add(warning);
+        }
+        return new(initial, targets.Values.OrderBy(p => p.Id).ToArray(), warnings.Order().ToArray(), protectionComplete);
     }
 }

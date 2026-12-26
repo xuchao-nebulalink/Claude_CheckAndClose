@@ -13,6 +13,7 @@ public sealed record CoworkServiceResult(CoworkServiceSnapshot? Snapshot,
     IReadOnlyList<string> Warnings, bool RequiresElevation = false)
 {
     // Absence must be established by the backend, not inferred from a failed query.
+    public bool? Installed => Snapshot is not null ? true : ConfirmedStopped ? false : null;
     public bool ConfirmedStopped => Warnings.Count == 0 && !RequiresElevation &&
         (Snapshot is null || (Snapshot.Verified && Snapshot.State == CoworkServiceState.Stopped));
 }

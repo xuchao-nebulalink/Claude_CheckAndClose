@@ -10,7 +10,7 @@ fi
 mkdir -p "$BUILD_DIR"
 /usr/bin/xcrun clang -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter \
     -Wno-unused-function -arch arm64 -arch x86_64 \
-    -mmacosx-version-min=12.0 -framework AppKit -framework Foundation \
+    -mmacosx-version-min=12.0 -framework AppKit -framework Foundation -framework Security \
     "$SOURCE_DIR/ClaudeControl.m" -o "$BUILD_DIR/ClaudeControl"
 /usr/bin/xcrun clang -fobjc-arc -O2 -framework AppKit -framework Foundation \
     "$SOURCE_DIR/IconMaker.m" -o "$BUILD_DIR/IconMaker"

@@ -20,6 +20,25 @@ public sealed class WindowsProcessSystem : IProcessSystem
     public Snapshot Capture(IReadOnlyCollection<ProcessRecord>? tracked = null)
     {
         var processes = new Dictionary<int, ProcessRecord>();
+        // Never reuse an earlier scan's trust decision after an update.
+        var verifiedImages = new Dictionary<string, bool>(StringComparer.Ordinal);
+        ProcessRecord VerifyNative(ProcessRecord record)
+        {
+            string path = record.ImagePath;
+            if (ProcessRules.NativeCandidate(path) is null) return record;
+            if (!verifiedImages.TryGetValue(path, out bool verified))
+            {
+                // Do not open UNC paths or mapped network drives for signature checks.
+                if (Path.IsPathFullyQualified(path) && path.Length > 2 && path[1] == ':' &&
+                    new DriveInfo(path[..3]).DriveType == DriveType.Fixed)
+                {
+                    var signature = CoworkServiceSystem.VerifyPublisherFile(path);
+                    verified = signature.SignatureValid && signature.IsAnthropic;
+                }
+                verifiedImages[path] = verified;
+            }
+            return record with { PublisherVerified = verified };
+        }
         var warnings = new List<string>();
         var trackedIds = (tracked ?? []).Select(p => p.Id).ToHashSet();
         var parents = new Dictionary<int, int>();
@@ -39,7 +58,8 @@ public sealed class WindowsProcessSystem : IProcessSystem
                 parents[id] = parent;
                 string name = row["Name"] as string ?? "";
                 ProcessRecord? process = Read(id, parent, out int error);
-                bool relevantName = name.StartsWith("claude", StringComparison.OrdinalIgnoreCase) || IsRuntime(name);
+                bool relevantName = name.StartsWith("claude", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("chrome_crashpad_handler.exe", StringComparison.OrdinalIgnoreCase) || IsRuntime(name);
                 if (process is null)
                 {
                     if (error != 0 && error != 87 && error != 1168) unreadable[id] = (name, error);
@@ -60,7 +80,7 @@ public sealed class WindowsProcessSystem : IProcessSystem
                 if (!joined)
                 {
                     unjoined[id] = name;
-                    if (relevantName || trackedIds.Contains(id) || ProcessRules.RootKind(process) is not null || IsRuntime(Path.GetFileName(process.ImagePath)))
+                    if (relevantName || trackedIds.Contains(id) || ProcessRules.NativeCandidate(process.ImagePath) is not null || IsRuntime(Path.GetFileName(process.ImagePath)))
                         warnings.Add($"PID {id} 的 WMI 与本机创建时间不一致，未采用该行的父进程或命令参数，无法完整确认。");
                     continue;
                 }
@@ -71,6 +91,7 @@ public sealed class WindowsProcessSystem : IProcessSystem
                         warnings.Add($"PID {id}（{name}）无法读取脚本入口，无法完整检查该 Node/Bun 进程。");
                     else process = process with { Arguments = SplitArguments(commandLine) };
                 }
+                process = VerifyNative(process);
                 string? entryWarning = ProcessRules.RootWarning(process);
                 if (entryWarning is not null) warnings.Add(entryWarning);
                 processes[id] = process;
@@ -90,7 +111,12 @@ public sealed class WindowsProcessSystem : IProcessSystem
             if (processes.ContainsKey(expected.Id)) continue;
             ProcessRecord? current = Read(expected.Id, expected.ParentId, out int error);
             if (current is not null && expected.SameIdentity(current))
-                processes[expected.Id] = current with { Arguments = expected.Arguments, Kind = expected.Kind };
+            {
+                current = VerifyNative(current);
+                string? warning = ProcessRules.RootWarning(current);
+                if (warning is not null) warnings.Add(warning);
+                processes[expected.Id] = current with { Kind = expected.Kind };
+            }
             else if (current is null && error != 0 && error != 87 && error != 1168)
             {
                 uncertain.Add(expected.Id);
@@ -98,7 +124,7 @@ public sealed class WindowsProcessSystem : IProcessSystem
             }
         }
         bool complete = ProcessRules.CanEstablishAncestors(processes, parents, CurrentId, uncertain);
-        if (!complete) warnings.Add("本工具的活动祖先链无法完整核实；本次只检查，不执行关闭。请从桌面独立打开工具后重试。");
+        if (!complete) warnings.Add("本工具的活动祖先链无法完整核实；已停止后续关闭操作。请从桌面独立打开工具后重试。");
         return new(processes, warnings, complete, uncertain);
     }
 
@@ -155,7 +181,8 @@ public sealed class WindowsProcessSystem : IProcessSystem
         if (handle.IsInvalid) return ActionError(expected.Id, "请求退出", Marshal.GetLastWin32Error());
         ProcessRecord? current = ReadHandle(handle, expected.Id, expected.ParentId, out int error);
         if (current is null) return error == 0 ? null : ActionError(expected.Id, "复核身份", error);
-        if (!expected.SameIdentity(current)) return null;
+        if (!expected.SameIdentity(current) ||
+            !string.Equals(expected.ImagePath, current.ImagePath, StringComparison.OrdinalIgnoreCase)) return null;
         // Holding this verified process handle prevents a PID-only action on a replacement.
         try
         {
@@ -175,7 +202,8 @@ public sealed class WindowsProcessSystem : IProcessSystem
         if (handle.IsInvalid) return ActionError(expected.Id, "结束进程", Marshal.GetLastWin32Error());
         ProcessRecord? current = ReadHandle(handle, expected.Id, expected.ParentId, out int error);
         if (current is null) return error == 0 ? null : ActionError(expected.Id, "复核身份", error);
-        if (!expected.SameIdentity(current)) return null;
+        if (!expected.SameIdentity(current) ||
+            !string.Equals(expected.ImagePath, current.ImagePath, StringComparison.OrdinalIgnoreCase)) return null;
         if (!TerminateProcess(handle, 0))
         {
             int failure = Marshal.GetLastWin32Error();
